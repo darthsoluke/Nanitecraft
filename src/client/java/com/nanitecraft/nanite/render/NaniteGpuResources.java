@@ -56,11 +56,17 @@ final class NaniteGpuResources {
 	// Visibility
 	private static int visibleCount;
 	private static final int[] visibleIndices = new int[MAX_CLUSTERS];
+	private static long lastDiagLog;
 	private static int lastNonEmptyTiles;
 
 	// Material palette
 	private static final int[] paletteBlockIds = new int[256];
 	private static int paletteSize;
+
+	// Section cache: packed section pos → texture row (avoids re-uploading block data)
+	private static final java.util.HashMap<Long, Integer> sectionRowCache = new java.util.HashMap<>();
+	private static final float[] tempCenters = new float[MAX_CLUSTERS * 4];
+	private static final float[] tempParams = new float[MAX_CLUSTERS * 4];
 
 	// Logging throttle
 	private static volatile long lastLogNanos;
@@ -70,10 +76,11 @@ final class NaniteGpuResources {
 	static void initialize() {
 		if (viewBuffer != null) return;
 
-		// View buffer: cameraPos(vec4) + lodParams(vec4) + invViewProj(mat4)
+		// View buffer: cameraPos(vec4) + lodParams(vec4) + invViewProj(mat4) + viewProj(mat4)
 		Std140SizeCalculator viewCalc = new Std140SizeCalculator();
 		viewCalc.putVec4();
 		viewCalc.putVec4();
+		viewCalc.putMat4f();
 		viewCalc.putMat4f();
 		viewBuffer = RenderSystem.getDevice().createBuffer(
 			() -> "Nanite View", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, viewCalc.get());
@@ -84,9 +91,9 @@ final class NaniteGpuResources {
 		clusterBuffer = RenderSystem.getDevice().createBuffer(
 			() -> "Nanite Clusters", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, clusterCalc.get());
 
-		// Tile buffer: ivec4[TILE_COUNT] — up to 4 cluster indices per tile
+		// Tile buffer: ivec4[TILE_COUNT*2] — up to 8 cluster indices per tile
 		Std140SizeCalculator tileCalc = new Std140SizeCalculator();
-		for (int i = 0; i < TILE_COUNT; i++) tileCalc.putIVec4();
+		for (int i = 0; i < TILE_COUNT * 2; i++) tileCalc.putIVec4();
 		tileBuffer = RenderSystem.getDevice().createBuffer(
 			() -> "Nanite Tiles", GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_MAP_WRITE, tileCalc.get());
 
@@ -112,7 +119,7 @@ final class NaniteGpuResources {
 		return blockDataTexture != null ? blockDataTexture.getTextureView() : null;
 	}
 
-	static void updateView(float camX, float camY, float camZ, float maxDist, Matrix4f invViewProj) {
+	static void updateView(float camX, float camY, float camZ, float maxDist, Matrix4f invViewProj, Matrix4f viewProj) {
 		if (viewBuffer == null) return;
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 		try (GpuBuffer.MappedView mapped = encoder.mapBuffer(viewBuffer, false, true)) {
@@ -120,6 +127,7 @@ final class NaniteGpuResources {
 			b.putVec4(camX, camY, camZ, 0.0f);
 			b.putVec4(maxDist, 0.0f, 0.0f, 0.0f);
 			b.putMat4f(invViewProj);
+			b.putMat4f(viewProj);
 		}
 	}
 
@@ -128,7 +136,7 @@ final class NaniteGpuResources {
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 		try (GpuBuffer.MappedView mapped = encoder.mapBuffer(tileBuffer, false, true)) {
 			Std140Builder b = Std140Builder.intoBuffer(mapped.data());
-			for (int i = 0; i < TILE_COUNT; i++) b.putIVec4(-1, -1, -1, -1);
+			for (int i = 0; i < TILE_COUNT * 2; i++) b.putIVec4(-1, -1, -1, -1);
 		}
 	}
 
@@ -141,14 +149,18 @@ final class NaniteGpuResources {
 		int radiusChunks = Math.max(2, (int) Math.ceil(renderDist / 16.0f));
 		float maxDist2 = renderDist * renderDist;
 
-		// Reset palette — slot 0 = air (never rendered)
-		paletteSize = 1;
-		paletteBlockIds[0] = BuiltInRegistries.BLOCK.getId(Blocks.AIR);
+		// Palette is persistent — only init slot 0 once
+		if (paletteSize == 0) {
+			paletteSize = 1;
+			paletteBlockIds[0] = BuiltInRegistries.BLOCK.getId(Blocks.AIR);
+		}
 
 		int count = 0;
-		float[] tempCenters = new float[MAX_CLUSTERS * 4];
-		float[] tempParams = new float[MAX_CLUSTERS * 4];
-		float[] distSq = new float[MAX_CLUSTERS];
+		boolean textureChanged = false;
+		java.util.HashSet<Long> usedKeys = new java.util.HashSet<>();
+		// Collect cached rows to avoid conflicts
+		java.util.HashSet<Integer> reservedRows = new java.util.HashSet<>(sectionRowCache.values());
+		int nextFreeRow = 0;
 
 		for (int dz = -radiusChunks; dz <= radiusChunks && count < MAX_CLUSTERS; dz++) {
 			for (int dx = -radiusChunks; dx <= radiusChunks && count < MAX_CLUSTERS; dx++) {
@@ -176,6 +188,27 @@ final class NaniteGpuResources {
 					if (d2 > maxDist2) continue;
 
 					int idx = count;
+					long key = SectionPos.asLong(
+						SectionPos.blockToSectionCoord(minBlockX),
+						sectionY,
+						SectionPos.blockToSectionCoord(minBlockZ));
+					usedKeys.add(key);
+
+					Integer cachedRow = sectionRowCache.get(key);
+					int row;
+					if (cachedRow != null) {
+						row = cachedRow;
+					} else {
+						// Find a free row that doesn't conflict with cached rows
+						while (nextFreeRow < MAX_CLUSTERS && reservedRows.contains(nextFreeRow)) nextFreeRow++;
+						if (nextFreeRow >= MAX_CLUSTERS) break;
+						row = nextFreeRow++;
+						reservedRows.add(row);
+						fillBlockDataRow(section, row);
+						sectionRowCache.put(key, row);
+						textureChanged = true;
+					}
+
 					int base = idx * 4;
 					tempCenters[base] = cx;
 					tempCenters[base + 1] = cy;
@@ -184,15 +217,14 @@ final class NaniteGpuResources {
 					tempParams[base] = originX;
 					tempParams[base + 1] = originY;
 					tempParams[base + 2] = originZ;
-					tempParams[base + 3] = (float) idx; // data texture row
-					distSq[idx] = d2;
-
-					// Fill block data texture row
-					fillBlockDataRow(section, idx);
+					tempParams[base + 3] = (float) row;
 					count++;
 				}
 			}
 		}
+
+		// Evict stale cache entries
+		sectionRowCache.keySet().retainAll(usedKeys);
 
 		if (count == 0) return false;
 		clusterCount = count;
@@ -231,8 +263,8 @@ final class NaniteGpuResources {
 			}
 		}
 
-		// Upload block data texture
-		blockDataTexture.upload();
+		// Upload block data texture only if changed
+		if (textureChanged) blockDataTexture.upload();
 
 		// Log periodically
 		long now = System.nanoTime();
@@ -250,13 +282,13 @@ final class NaniteGpuResources {
 				for (int x = 0; x < 16; x++) {
 					BlockState state = section.getBlockState(x, y, z);
 					int paletteIdx = 0;
-					if (!state.isAir()) {
+					if (!state.isAir() && state.isSolidRender()) {
 						int blockId = BuiltInRegistries.BLOCK.getId(state.getBlock());
 						paletteIdx = getOrAddPaletteIndex(blockId);
 					}
 					int texelX = x + z * 16 + y * 256;
-					// setPixel takes ARGB; put paletteIdx in R (bits 16-23)
-					blockDataImage.setPixel(texelX, row, 0xFF000000 | ((paletteIdx & 0xFF) << 16));
+					int v = paletteIdx & 0xFF;
+					blockDataImage.setPixel(texelX, row, 0xFF000000 | (v << 16) | (v << 8) | v);
 				}
 			}
 		}
@@ -276,30 +308,95 @@ final class NaniteGpuResources {
 	static void updateVisibleWithFrustum(Frustum frustum, Matrix4f viewProj,
 			float camX, float camY, float camZ, float maxDist) {
 		visibleCount = 0;
+		int frustumCulled = 0, distCulled = 0;
 		for (int i = 0; i < clusterCount; i++) {
 			int base = i * 4;
 			float cx = clusterCenters[base], cy = clusterCenters[base+1], cz = clusterCenters[base+2];
 			float r = clusterCenters[base+3];
 			if (r <= 0) continue;
 			float dx = cx - camX, dy = cy - camY, dz = cz - camZ;
-			if (dx*dx + dy*dy + dz*dz > maxDist * maxDist) continue;
+			if (dx*dx + dy*dy + dz*dz > maxDist * maxDist) { distCulled++; continue; }
 			AABB bounds = new AABB(cx-r, cy-r, cz-r, cx+r, cy+r, cz+r);
-			if (frustum != null && !frustum.isVisible(bounds)) continue;
+			if (frustum != null && !frustum.isVisible(bounds)) { frustumCulled++; continue; }
 			if (visibleCount < MAX_CLUSTERS) {
 				visibleIndices[visibleCount++] = i;
 			}
 		}
 		updateTiles(viewProj, camX, camY, camZ, maxDist);
+
+		// Diagnostic: log every 2 seconds
+		long now = System.currentTimeMillis();
+		if (now - lastDiagLog > 2000) {
+			lastDiagLog = now;
+			// Sample first visible cluster projection
+			String sample = "";
+			if (visibleCount > 0 && viewProj != null) {
+				int ci = visibleIndices[0];
+				int b = ci * 4;
+				float cx2 = clusterCenters[b]-camX, cy2 = clusterCenters[b+1]-camY, cz2 = clusterCenters[b+2]-camZ;
+				float cw2 = viewProj.m03()*cx2 + viewProj.m13()*cy2 + viewProj.m23()*cz2 + viewProj.m33();
+				float nx = (viewProj.m00()*cx2 + viewProj.m10()*cy2 + viewProj.m20()*cz2 + viewProj.m30()) / cw2;
+				float ny = (viewProj.m01()*cx2 + viewProj.m11()*cy2 + viewProj.m21()*cz2 + viewProj.m31()) / cw2;
+				sample = String.format(" sample[%d] ndc=(%.2f,%.2f) cw=%.1f", ci, nx, ny, cw2);
+			}
+			LOGGER.info("visible={} frustumCulled={} distCulled={} tiles={}/{}{}",
+				visibleCount, frustumCulled, distCulled, lastNonEmptyTiles, TILE_COUNT, sample);
+		}
 	}
 
 	private static void updateTiles(Matrix4f viewProj, float camX, float camY, float camZ, float maxDist) {
 		if (DEBUG_FORCE_TILES && tileBuffer != null) {
+			int cameraCluster = -1;
+			for (int i = 0; i < clusterCount; i++) {
+				int base = i * 4;
+				float ox = clusterParams[base];
+				float oy = clusterParams[base + 1];
+				float oz = clusterParams[base + 2];
+				if (camX >= ox && camX < ox + 16.0f
+					&& camY >= oy && camY < oy + 16.0f
+					&& camZ >= oz && camZ < oz + 16.0f) {
+					cameraCluster = i;
+					break;
+				}
+			}
+
+			int[] nearest = new int[] {-1, -1, -1, -1};
+			float[] nearestDist = new float[] {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE};
+			for (int i = 0; i < clusterCount; i++) {
+				int base = i * 4;
+				float r = clusterCenters[base + 3];
+				if (r <= 0.0f) continue;
+				float dx = clusterCenters[base] - camX;
+				float dy = clusterCenters[base + 1] - camY;
+				float dz = clusterCenters[base + 2] - camZ;
+				float d2 = dx * dx + dy * dy + dz * dz;
+				for (int s = 0; s < 4; s++) {
+					if (d2 < nearestDist[s]) {
+						for (int j = 3; j > s; j--) {
+							nearestDist[j] = nearestDist[j - 1];
+							nearest[j] = nearest[j - 1];
+						}
+						nearestDist[s] = d2;
+						nearest[s] = i;
+						break;
+					}
+				}
+			}
 			CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
 			try (GpuBuffer.MappedView mapped = encoder.mapBuffer(tileBuffer, false, true)) {
 				Std140Builder b = Std140Builder.intoBuffer(mapped.data());
 				for (int i = 0; i < TILE_COUNT; i++) {
-					b.putIVec4(0, 0, 0, 0);
+					if (cameraCluster >= 0) {
+						b.putIVec4(cameraCluster, cameraCluster, cameraCluster, cameraCluster);
+						b.putIVec4(cameraCluster, cameraCluster, cameraCluster, cameraCluster);
+					} else {
+						b.putIVec4(nearest[0], nearest[1], nearest[2], nearest[3]);
+						b.putIVec4(-1, -1, -1, -1);
+					}
 				}
+			}
+			if (cameraCluster >= 0) {
+				LOGGER.info("Debug: camera inside cluster {}", cameraCluster);
 			}
 			lastNonEmptyTiles = TILE_COUNT;
 			return;
@@ -311,12 +408,14 @@ final class NaniteGpuResources {
 			return;
 		}
 
-		// Each tile stores up to 4 cluster indices sorted by depth (closest first)
-		int[] tiles = new int[TILE_COUNT * 4];
-		float[][] tileDepths = new float[TILE_COUNT][4];
+		// Each tile stores up to 8 cluster indices sorted by depth (closest first)
+		int[] tiles = new int[TILE_COUNT * 8];
+		float[][] tileDepths = new float[TILE_COUNT][8];
 		for (int i = 0; i < TILE_COUNT; i++) {
-			tiles[i*4] = tiles[i*4+1] = tiles[i*4+2] = tiles[i*4+3] = -1;
-			tileDepths[i][0] = tileDepths[i][1] = tileDepths[i][2] = tileDepths[i][3] = Float.MAX_VALUE;
+			for (int s = 0; s < 8; s++) {
+				tiles[i*8+s] = -1;
+				tileDepths[i][s] = Float.MAX_VALUE;
+			}
 		}
 
 		float focalY = (float) Math.sqrt(
@@ -325,7 +424,7 @@ final class NaniteGpuResources {
 		for (int vi = 0; vi < visibleCount; vi++) {
 			int ci = visibleIndices[vi];
 			int cBase = ci * 4;
-			float cx = clusterCenters[cBase], cy = clusterCenters[cBase+1], cz = clusterCenters[cBase+2];
+			float cx = clusterCenters[cBase]-camX, cy = clusterCenters[cBase+1]-camY, cz = clusterCenters[cBase+2]-camZ;
 			float radius = clusterCenters[cBase+3];
 
 			float cw = viewProj.m03()*cx + viewProj.m13()*cy + viewProj.m23()*cz + viewProj.m33();
@@ -337,8 +436,7 @@ final class NaniteGpuResources {
 			float sy = ndcY * 0.5f + 0.5f;
 			float rTile = radius * focalY * 1.5f / (cw * 2.0f);
 
-			float dx = cx-camX, dy = cy-camY, dz = cz-camZ;
-			float depth = (float) Math.sqrt(dx*dx + dy*dy + dz*dz);
+			float depth = (float) Math.sqrt(cx*cx + cy*cy + cz*cz);
 
 			int txMin = Math.max(0, Math.min((int)((sx-rTile)*TILE_SIZE), TILE_SIZE-1));
 			int txMax = Math.max(0, Math.min((int)((sx+rTile)*TILE_SIZE), TILE_SIZE-1));
@@ -356,10 +454,7 @@ final class NaniteGpuResources {
 
 		int nonEmptyTiles = 0;
 		for (int i = 0; i < TILE_COUNT; i++) {
-			int base = i * 4;
-			if (tiles[base] >= 0 || tiles[base+1] >= 0 || tiles[base+2] >= 0 || tiles[base+3] >= 0) {
-				nonEmptyTiles++;
-			}
+			if (tiles[i * 8] >= 0) nonEmptyTiles++;
 		}
 		lastNonEmptyTiles = nonEmptyTiles;
 
@@ -367,19 +462,18 @@ final class NaniteGpuResources {
 		try (GpuBuffer.MappedView mapped = encoder.mapBuffer(tileBuffer, false, true)) {
 			Std140Builder b = Std140Builder.intoBuffer(mapped.data());
 			for (int i = 0; i < TILE_COUNT; i++) {
-				int base = i * 4;
+				int base = i * 8;
 				b.putIVec4(tiles[base], tiles[base+1], tiles[base+2], tiles[base+3]);
+				b.putIVec4(tiles[base+4], tiles[base+5], tiles[base+6], tiles[base+7]);
 			}
 		}
 	}
 
 	private static void insertTileCluster(int[] tiles, float[] depths, int tile, int clusterIdx, float depth) {
-		int base = tile * 4;
-		// Find insertion point (sorted by depth ascending)
-		for (int slot = 0; slot < 4; slot++) {
+		int base = tile * 8;
+		for (int slot = 0; slot < 8; slot++) {
 			if (depth < depths[slot]) {
-				// Shift remaining entries down
-				for (int j = 3; j > slot; j--) {
+				for (int j = 7; j > slot; j--) {
 					tiles[base+j] = tiles[base+j-1];
 					depths[j] = depths[j-1];
 				}

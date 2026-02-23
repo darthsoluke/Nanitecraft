@@ -37,7 +37,7 @@ public abstract class NaniteLevelRendererMixin {
 		CallbackInfo ci
 	) {
 		nanitecraft$renderedOpaque = false;
-		NaniteRenderHook.beginFrame(viewMatrix, levelRenderState);
+		NaniteRenderHook.beginFrame(viewMatrix, frustum, levelRenderState);
 	}
 
 	@Inject(

@@ -25,6 +25,7 @@ public class NaniteCraftClient implements ClientModInitializer {
 	private static volatile boolean sentHudMessage;
 	private static KeyMapping toggleDebugKey;
 	private static KeyMapping openConfigKey;
+	private static KeyMapping toggleVanillaKey;
 	private static long lastConfigCheckNanos;
 
 	@Override
@@ -46,6 +47,12 @@ public class NaniteCraftClient implements ClientModInitializer {
 			GLFW.GLFW_KEY_F7,
 			KeyMapping.Category.MISC
 		));
+		toggleVanillaKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+			"key.nanitecraft.toggle_vanilla",
+			InputConstants.Type.KEYSYM,
+			GLFW.GLFW_KEY_F8,
+			KeyMapping.Category.MISC
+		));
 		ClientTickEvents.END_CLIENT_TICK.register(client -> {
 			while (toggleDebugKey.consumeClick()) {
 				NaniteDebug.toggleDebugVisuals();
@@ -59,6 +66,16 @@ public class NaniteCraftClient implements ClientModInitializer {
 			}
 			while (openConfigKey.consumeClick()) {
 				client.setScreen(new NaniteConfigScreen(client.screen));
+			}
+			while (toggleVanillaKey.consumeClick()) {
+				boolean newVal = !NaniteConfig.isReplaceVanillaTerrain();
+				NaniteConfig.setReplaceVanillaTerrain(newVal);
+				NaniteConfig.save();
+				if (client.player != null) {
+					client.gui.getChat().addMessage(Component.literal(
+						newVal ? "NaniteCraft: Replacing vanilla terrain (ON)" : "NaniteCraft: Vanilla terrain (OFF)"
+					));
+				}
 			}
 			long now = System.nanoTime();
 			if (now - lastConfigCheckNanos > 1_000_000_000L) {

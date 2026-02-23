@@ -6,25 +6,28 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.textures.FilterMode;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.renderer.culling.Frustum;
 import com.nanitecraft.nanite.config.NaniteConfig;
 import com.nanitecraft.nanite.debug.NaniteDebug;
+
 import net.minecraft.client.renderer.state.LevelRenderState;
+import net.minecraft.client.renderer.texture.TextureAtlas;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import org.joml.Matrix4f;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
-import net.minecraft.client.renderer.texture.TextureAtlas;
 
 public final class NaniteRenderHook {
+	private static final Logger LOGGER = LoggerFactory.getLogger("NaniteCraft");
 	private static final ThreadLocal<FrameState> FRAME_STATE = new ThreadLocal<>();
 	private static final NaniteRenderTargets TARGETS = new NaniteRenderTargets();
+	private static long lastDiagLog;
 
 	private NaniteRenderHook() {}
 
-	public static void beginFrame(Matrix4f viewMatrix, LevelRenderState levelRenderState) {
-		FRAME_STATE.set(new FrameState(viewMatrix, levelRenderState));
+	public static void beginFrame(Matrix4f viewMatrix, net.minecraft.client.renderer.culling.Frustum frustum, LevelRenderState levelRenderState) {
+		FRAME_STATE.set(new FrameState(viewMatrix, frustum, levelRenderState));
 	}
 
 	public static void endFrame() {
@@ -34,6 +37,7 @@ public final class NaniteRenderHook {
 	public static void renderOpaque(RenderTarget renderTarget) {
 		NaniteRenderer.initialize();
 		if (!NaniteRenderer.isInitialized()) return;
+		if (!NaniteConfig.isReplaceVanillaTerrain()) return;
 		NaniteDebug.markRender();
 		if (FRAME_STATE.get() == null) return;
 
@@ -42,39 +46,38 @@ public final class NaniteRenderHook {
 		RenderTarget visTarget = TARGETS.getOrCreateVisTarget(width, height);
 
 		CommandEncoder encoder = RenderSystem.getDevice().createCommandEncoder();
-		if (NaniteConfig.isReplaceVanillaTerrain() && renderTarget.getColorTexture() != null) {
-			if (renderTarget.getDepthTexture() != null) {
-				encoder.clearColorAndDepthTextures(renderTarget.getColorTexture(), 0x00000000, renderTarget.getDepthTexture(), 1.0);
-			} else {
-				encoder.clearColorTexture(renderTarget.getColorTexture(), 0x00000000);
-			}
-		}
 
+		// Step 1: Camera data for ray construction
 		Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
 		float camX = (float) camera.position().x;
 		float camY = (float) camera.position().y;
 		float camZ = (float) camera.position().z;
-		float fov = Minecraft.getInstance().options.fov().get().floatValue();
+		// Build projection and inverse view-projection matrices
+		float fov;
+		try {
+			var m = Minecraft.getInstance().gameRenderer.getClass().getDeclaredMethod("getFov", Camera.class, float.class, boolean.class);
+			m.setAccessible(true);
+			fov = ((Number) m.invoke(Minecraft.getInstance().gameRenderer, camera, 1.0f, true)).floatValue();
+		} catch (Exception e) {
+			fov = Minecraft.getInstance().options.fov().get().floatValue();
+		}
+		Matrix4f vm = FRAME_STATE.get().viewMatrix();
 		Matrix4f proj = Minecraft.getInstance().gameRenderer.getProjectionMatrix(fov);
-		Matrix4f view = FRAME_STATE.get().viewMatrix() != null
-			? new Matrix4f(FRAME_STATE.get().viewMatrix())
-			: new Matrix4f().identity().rotate(camera.rotation()).translate(-camX, -camY, -camZ);
-		Matrix4f viewProj = new Matrix4f(proj).mul(view);
+		Matrix4f viewProj = new Matrix4f(proj).mul(vm);
 		Matrix4f invViewProj = new Matrix4f(viewProj).invert();
-		Frustum frustum = new Frustum(view, proj);
-		frustum.prepare(camX, camY, camZ);
+		float renderDist = Math.min(Minecraft.getInstance().options.renderDistance().get(), 8) * 16.0f;
 
-		float renderDist = NaniteConfig.getRenderDistanceChunks() * 16.0f;
-		float screenScale = proj.m11() * height * 0.5f;
-		ClientLevel level = Minecraft.getInstance().level;
+		NaniteGpuResources.updateView(camX, camY, camZ, renderDist, invViewProj, viewProj);
 
-		// Update GPU data
-		boolean usedWorld = NaniteGpuResources.updateClustersFromWorld(level, camX, camY, camZ, renderDist, screenScale);
-		if (level != null) NaniteGpuResources.updateMaterialsFromWorld(level);
-		NaniteGpuResources.updateVisibleWithFrustum(frustum, viewProj, camX, camY, camZ, renderDist);
-		NaniteGpuResources.updateView(camX, camY, camZ, renderDist, invViewProj);
+		// Upload all visible clusters, assign tiles, fill materials
+		var level = Minecraft.getInstance().level;
+		if (level != null) {
+			NaniteGpuResources.updateClustersFromWorld(level, camX, camY, camZ, renderDist, 0.0f);
+			NaniteGpuResources.updateVisibleWithFrustum(FRAME_STATE.get().frustum(), viewProj, camX, camY, camZ, renderDist);
+			NaniteGpuResources.updateMaterialsFromWorld(level);
+		}
 
-		// Pass 1: Terrain (DDA raycasting → vis buffer)
+		// Pass 1: Terrain → vis buffer
 		try (RenderPass pass = encoder.createRenderPass(
 				() -> "Nanite Terrain",
 				visTarget.getColorTextureView(), OptionalInt.of(0x00000000),
@@ -109,13 +112,14 @@ public final class NaniteRenderHook {
 			pass.bindTexture("Sampler0",
 				visTarget.getColorTextureView(),
 				RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+			if (!NaniteDebug.isDebugVisuals() && visTarget.getDepthTextureView() != null) {
+				pass.bindTexture("DepthSampler",
+					visTarget.getDepthTextureView(),
+					RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+			}
 			pass.draw(0, 3);
-		}
-
-		if (renderTarget.getDepthTextureView() != null && visTarget.getDepthTextureView() != null) {
-			renderTarget.copyDepthFrom(visTarget);
 		}
 	}
 
-	private record FrameState(Matrix4f viewMatrix, LevelRenderState levelRenderState) {}
+	private record FrameState(Matrix4f viewMatrix, net.minecraft.client.renderer.culling.Frustum frustum, LevelRenderState levelRenderState) {}
 }

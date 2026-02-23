@@ -49,10 +49,11 @@ public final class NanitePipelines {
 			.withFragmentShader(Identifier.fromNamespaceAndPath("nanitecraft", "core/nanite_resolve_real"))
 			.withSampler("Sampler0")
 			.withSampler("AtlasSampler")
+			.withSampler("DepthSampler")
 			.withUniform("NaniteMaterials", UniformType.UNIFORM_BUFFER)
 			.withVertexFormat(DefaultVertexFormat.EMPTY, VertexFormat.Mode.TRIANGLES)
-			.withDepthWrite(false)
-			.withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+			.withDepthWrite(true)
+			.withDepthTestFunction(DepthTestFunction.LEQUAL_DEPTH_TEST)
 			.build());
 	}
 }

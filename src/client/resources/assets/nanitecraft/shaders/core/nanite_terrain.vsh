@@ -7,6 +7,5 @@ void main() {
     vec4 pos = vec4(uv * vec2(2, 2) + vec2(-1, -1), 0, 1);
 
     gl_Position = pos;
-    // Map full-screen triangle UVs from [0,2] to [0,1]
-    texCoord = uv * 0.5;
+    texCoord = uv;
 }
