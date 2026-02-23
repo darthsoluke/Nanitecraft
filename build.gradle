@@ -11,6 +11,8 @@ base {
 }
 
 repositories {
+    maven { url = 'https://api.modrinth.com/maven' }
+	maven { url = 'https://repo.spongepowered.org/maven' }
 	// Add repositories to retrieve artifacts from in here.
 	// You should only use this when depending on other mods because
 	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
@@ -22,10 +24,15 @@ loom {
 	splitEnvironmentSourceSets()
 
 	mods {
-		"modid" {
+		"nanitecraft" {
 			sourceSet sourceSets.main
 			sourceSet sourceSets.client
 		}
+	}
+
+	mixin {
+		defaultRefmapName = "nanitecraft.refmap.json"
+		useLegacyMixinAp = true
 	}
 
 }
@@ -38,6 +45,9 @@ dependencies {
 
 	// Fabric API. This is technically optional, but you probably want it anyway.
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+    modImplementation "maven.modrinth:iris:1.10.5+1.21.11-fabric"
+    modImplementation "maven.modrinth:sodium:mc1.21.11-0.8.4-fabric"
+	annotationProcessor "org.spongepowered:mixin:0.8.5:processor"
 	
 }
 
@@ -71,6 +81,16 @@ jar {
 	}
 }
 
+tasks.register("copyModJar", Copy) {
+	dependsOn tasks.named("remapJar")
+	from(tasks.named("remapJar").flatMap { it.archiveFile })
+	into("C:\\Users\\w1121\\Desktop\\游戏\\PCL\\.minecraft\\versions\\1.21.11-Fabric 0.18.4\\mods")
+}
+
+tasks.named("build") {
+	finalizedBy(tasks.named("copyModJar"))
+}
+
 // configure the maven publication
 publishing {
 	publications {
@@ -88,3 +108,6 @@ publishing {
 		// retrieving dependencies.
 	}
 }
+
+
+

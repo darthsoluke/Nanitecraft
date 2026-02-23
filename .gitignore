@@ -32,6 +32,10 @@ bin/
 
 run/
 
+# temp work dirs
+.tmp_iris/
+.tmp_mcsrc/
+
 # java
 
 hs_err_*.log

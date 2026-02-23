@@ -1,31 +1,29 @@
 {
 	"schemaVersion": 1,
-	"id": "modid",
+	"id": "nanitecraft",
 	"version": "${version}",
-	"name": "Example mod",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"name": "NaniteCraft",
+	"description": "Nanite-style renderer for Minecraft (chunk-level virtualized geometry)",
 	"authors": [
-		"Me!"
+		"NaniteCraft"
 	],
 	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
 	},
 	"license": "CC0-1.0",
-	"icon": "assets/modid/icon.png",
+	"icon": "assets/nanitecraft/icon.png",
 	"environment": "*",
 	"entrypoints": {
 		"main": [
-			"com.example.ExampleMod"
+			"com.nanitecraft.NaniteCraft"
 		],
 		"client": [
-			"com.example.ExampleModClient"
+			"com.nanitecraft.NaniteCraftClient"
 		]
 	},
 	"mixins": [
-		"modid.mixins.json",
+		"nanitecraft.mixins.json",
 		{
-			"config": "modid.client.mixins.json",
+			"config": "nanitecraft.client.mixins.json",
 			"environment": "client"
 		}
 	],
@@ -33,9 +31,8 @@
 		"fabricloader": ">=0.18.2",
 		"minecraft": "~1.21.11",
 		"java": ">=21",
-		"fabric-api": "*"
-	},
-	"suggests": {
-		"another-mod": "*"
+		"fabric-api": "*",
+		"iris": "*",
+		"sodium": "*"
 	}
 }
